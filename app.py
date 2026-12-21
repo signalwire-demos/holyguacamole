@@ -495,7 +495,7 @@ class HolyGuacamoleAgent(AgentBase):
         # when they talk over the agent); set it explicitly so the intent is
         # documented in the rendered SWML rather than relying on the default.
         self.set_params({
-            "ai_model": "gpt-4.1-mini",
+            "ai_model": "gpt-6-luna",
             "transparent_barge": True,
             # Recording + AI disclosure, spoken VERBATIM by the platform rather
             # than by the LLM. A compliance notice must not depend on the model
