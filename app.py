@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from fastapi.responses import JSONResponse, Response
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
 from signalwire.rest import RestClient
 
 # Load environment variables from .env file (for local development)
@@ -1141,7 +1142,25 @@ class HolyGuacamoleAgent(AgentBase):
                     }
                 },
                 "required": ["item_name", "quantity"]
-            }
+            },
+            # The greeting step's only function, and one the model may call
+            # again straight after a result (one call per item), so nothing
+            # else stops it adding an item nobody ordered. A decision model
+            # checks, before the platform runs it, that the customer asked
+            # for this item.
+            gates=[SemanticGate(
+                "In `conversation`, did the customer's most recent turn ask for "
+                "the menu item given as `item_name` in `proposed_function`, in "
+                "any wording that means that item, or agree when Sigmond had "
+                "just asked them to confirm exactly that item?",
+                threshold=0.8,
+                on_fail=SwaigFunctionResult(
+                    "add_item was not run: the customer hasn't asked for that item."
+                ).back_to_back_functions(False),
+                true_means="The customer asked for this item just now, or said yes to Sigmond reading it back. The quantity isn't judged here.",
+                false_means="The customer hasn't spoken since being asked, or asked for something else, or the item comes from an earlier turn.",
+                id="customer_asked_for_item",
+            )]
         )
         def add_item(args, raw_data):
             """Add item to order"""
@@ -1943,7 +1962,24 @@ class HolyGuacamoleAgent(AgentBase):
                     }
                 },
                 "required": ["combo_type"]
-            }
+            },
+            # add_item's result carries the combo offer, and the model may
+            # call a function straight after add_item, so it could take the
+            # upgrade before the customer has heard the offer. A decision
+            # model checks, before the platform runs it, that the customer
+            # asked for it or accepted it.
+            gates=[SemanticGate(
+                "In `conversation`, did the customer's most recent turn ask for "
+                "the combo upgrade given as `combo_type` in `proposed_function`, "
+                "or say yes when Sigmond had just offered exactly that upgrade?",
+                threshold=0.8,
+                on_fail=SwaigFunctionResult(
+                    "upgrade_to_combo was not run: the customer hasn't accepted that upgrade."
+                ).back_to_back_functions(False),
+                true_means="The customer asked for this upgrade, or said yes to Sigmond offering it.",
+                false_means="The customer hasn't heard the offer or answered it, or declined, or asked for a different combo.",
+                id="customer_accepted_combo",
+            )]
         )
         def upgrade_to_combo(args, raw_data):
             """Replace individual items with a combo meal to save money"""
