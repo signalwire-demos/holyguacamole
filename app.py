@@ -1743,7 +1743,24 @@ class HolyGuacamoleAgent(AgentBase):
                 "type": "object",
                 "properties": {},
                 "required": []
-            }
+            },
+            # remove_item can chain into another call, and process_payment is
+            # offered in the same step, so the model could take payment before
+            # the customer has agreed to the order. A decision model checks,
+            # before the platform runs it, that the customer said yes.
+            gates=[SemanticGate(
+                "In `conversation`, did the customer's most recent turn agree "
+                "that the order is right and ready to pay for, either by saying "
+                "so or by saying yes when Sigmond had just read the order back "
+                "and asked whether it's correct?",
+                threshold=0.8,
+                on_fail=SwaigFunctionResult(
+                    "process_payment was not run: the customer hasn't agreed to the order."
+                ).back_to_back_functions(False),
+                true_means="The customer confirmed the order is correct and ready to pay.",
+                false_means="The customer hasn't answered the read-back, asked for a change, or said no.",
+                id="customer_confirmed_order",
+            )]
         )
         def process_payment(args, raw_data):
             """Process payment and generate order number"""
