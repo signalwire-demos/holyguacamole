@@ -92,6 +92,59 @@ VARIANT_QUESTION = {
 }
 
 
+TACO_TYPES = {"beef": "Beef Taco", "chicken": "Chicken Taco", "bean": "Bean Taco"}
+BURRITO_TYPES = {"beef": "Beef Burrito", "chicken": "Chicken Burrito", "bean": "Bean & Cheese Burrito"}
+_COUNT = {"a": 1, "an": 1, "one": 1, "two": 2, "both": 2, "2": 2, "1": 1}
+
+
+def _plural(name, n):
+    return f"{n} {name}s" if n > 1 else name
+
+
+def plural_name(name, n):
+    """'2 Taco Combos (4 Beef Tacos)', not '2 Taco Combo (4 Beef Tacos)s'."""
+    base, sep, rest = name.partition(" (")
+    return f"{n} {base}s{sep}{rest}"
+
+
+def combo_label(kind, mains):
+    """'Taco Combo (2 Beef Tacos)' or 'Burrito Combo (Chicken Burrito)' from
+    the tacos or burritos in it, so the kitchen knows what to make."""
+    counts = {}
+    for m in mains:
+        counts[m] = counts.get(m, 0) + 1
+    inside = ", ".join(_plural(name, n) for name, n in counts.items())
+    return f"{kind} Combo ({inside})" if inside else f"{kind} Combo"
+
+
+def parse_combo_choice(kind, choice):
+    """The tacos (two) or burrito (one) named in `choice`, or None when it
+    doesn't say exactly that. 'beef' or 'beef tacos' is two beef tacos;
+    'beef and chicken' is one of each; 'two chicken' is two chicken."""
+    text = (choice or "").lower()
+    types = TACO_TYPES if kind == "Taco" else BURRITO_TYPES
+    found = re.findall(r"(?:\b(a|an|one|two|both|1|2)\s+)?\b(beef|chicken|bean)", text)
+    if not found:
+        return None
+    if kind == "Burrito":
+        return [types[found[0][1]]] if len({t for _, t in found}) == 1 else None
+    if len(found) == 1:
+        n = _COUNT.get(found[0][0], 2)
+        return [types[found[0][1]]] * 2 if n == 2 else None
+    if len(found) == 2 and all(_COUNT.get(c, 1) == 1 for c, _ in found):
+        return [types[found[0][1]], types[found[1][1]]]
+    return None
+
+
+def said_words(words, raw_data):
+    """Whether the customer said every one of `words` in their latest turn.
+    True when there is no transcript to check."""
+    turns = latest_turns(raw_data)
+    if turns is None:
+        return True
+    return all(re.search(r"\b%s" % re.escape(w), turns[0]) for w in words)
+
+
 def chose_variant(item_name, raw_data):
     """Whether the customer chose this variant (small, not large; salsa, not
     guacamole) in their latest turn, or said yes to Sigmond offering exactly
@@ -1032,6 +1085,25 @@ class HolyGuacamoleAgent(AgentBase):
             
             return None
         
+        def combo_hint(items, item_name):
+            """For the drink-size or chips question: when choosing small, or
+            salsa, would make a combo that saves money, say so - otherwise a
+            customer who says 'large' loses the combo without knowing."""
+            want = {"Small Drink", "Large Drink"} if "Drink" in item_name else {"Chips & Salsa", "Chips & Guacamole"}
+            cheap = "Small Drink" if "Drink" in item_name else "Chips & Salsa"
+            other = "Chips & Salsa" if "Drink" in item_name else "Small Drink"
+            names = [i["name"] for i in items]
+            extra = [cheap] + ([] if other in names else [other])
+            trial = list(items) + [{"name": n, "quantity": 1, "price": next(
+                d["price"] for c in MENU.values() for d in c.values() if d["name"] == n)} for n in extra]
+            pitch = check_combo_opportunity(trial)
+            m = re.search(r"to an? (Taco|Burrito) Combo and save you (.+?)!", pitch or "")
+            if not m:
+                return ""
+            what = "A small one" if cheap == "Small Drink" else "Chips and salsa"
+            plus = "" if other in names else (" with chips and salsa" if other == "Chips & Salsa" else " with a small drink")
+            return f" {what}{plus} makes it a {m.group(1)} Combo and saves you {m.group(2)}."
+
         def find_menu_item(item_name):
             """Find item in menu by name with TF-IDF vector matching or fuzzy matching"""
             item_lower = item_name.lower().strip()
@@ -1201,6 +1273,10 @@ class HolyGuacamoleAgent(AgentBase):
                         "description": "How many of this item to add. Use the exact number the customer said: 'two beef tacos' -> 2, 'a couple waters' -> 2, 'a few burritos' -> 3. If they name an item with no number, use 1.",
                         "minimum": 1,
                         "maximum": 10
+                    },
+                    "combo_choice": {
+                        "type": "string",
+                        "description": "Only for a Taco Combo or Burrito Combo: what the customer said goes in it - two tacos ('beef and chicken', 'two beef') or one burrito ('chicken'). Leave it out if they haven't said; the tool asks."
                     }
                 },
                 "required": ["item_name", "quantity"]
@@ -1251,7 +1327,9 @@ class HolyGuacamoleAgent(AgentBase):
             # add_item("cheeseburger") answered "Okay!" and the model could tell
             # the customer it was added.
             _call_id = (raw_data or {}).get("call_id") or "unknown"
-            _sig = f"{item_name.strip().lower()}|{quantity}"
+            # The combo choice is part of the order: a beef-and-chicken Taco
+            # Combo then a two-bean one is two combos, not a duplicate.
+            _sig = f"{item_name.strip().lower()}|{quantity}|{(args.get('combo_choice') or '').strip().lower()}"
 
             def _claim_dedup_slot():
                 with swaig_mutation_lock:
@@ -1293,9 +1371,24 @@ class HolyGuacamoleAgent(AgentBase):
             # Find the item in menu
             sku, item_data, category = find_menu_item(item_name)
 
-            # "A drink" or "chips" with a size or dip the model picked: ask.
+            # "A drink" or "chips" with a size or dip the model picked: ask,
+            # and say so if the cheaper choice would make a combo.
             if sku and not chose_variant(item_data["name"], raw_data):
-                return spoken_result(VARIANT_QUESTION[item_data["name"]])
+                return spoken_result(VARIANT_QUESTION[item_data["name"]]
+                                     + combo_hint(order_state["items"], item_data["name"]))
+
+            # A combo is "2 tacos (your choice)" or "any burrito": the order
+            # has to say which, and only the customer can choose.
+            if sku in ("C001", "C002"):
+                kind = "Taco" if sku == "C001" else "Burrito"
+                mains = parse_combo_choice(kind, args.get("combo_choice"))
+                if not mains or not said_words(
+                        {m.split()[0].lower().replace("&", "") for m in mains}, raw_data):
+                    return spoken_result(
+                        "Which two tacos for the Taco Combo? We have beef, chicken and bean."
+                        if kind == "Taco" else
+                        "Which burrito for the Burrito Combo? We have beef, chicken, and bean and cheese.")
+                item_data = dict(item_data, name=combo_label(kind, mains))
             
             if not sku:
                 # A bare category word ("a taco", "a burrito") is ambiguous, not
@@ -1327,7 +1420,8 @@ class HolyGuacamoleAgent(AgentBase):
             # Check if item already in order
             existing_item = None
             for order_item in order_state["items"]:
-                if order_item["sku"] == sku:
+                # Name too: two Taco Combos with different tacos are two lines.
+                if order_item["sku"] == sku and order_item["name"] == item_data["name"]:
                     existing_item = order_item
                     break
             
@@ -1337,7 +1431,7 @@ class HolyGuacamoleAgent(AgentBase):
                 if new_quantity > MAX_ITEMS_PER_TYPE:
                     allowed_add = MAX_ITEMS_PER_TYPE - existing_item["quantity"]
                     if allowed_add <= 0:
-                        return chainable_result(f"You already have {existing_item['quantity']} {item_data['name']}s, which is the maximum of {MAX_ITEMS_PER_TYPE} per item type.")
+                        return chainable_result(f"You already have {plural_name(item_data['name'], existing_item['quantity'])}, which is the maximum of {MAX_ITEMS_PER_TYPE} per item type.")
                     quantity = allowed_add
                     new_quantity = MAX_ITEMS_PER_TYPE
                     limited_message = f" (Limited to {MAX_ITEMS_PER_TYPE} total per item type)"
@@ -1379,7 +1473,7 @@ class HolyGuacamoleAgent(AgentBase):
                 order_state["items"].append(new_item)
                 
                 if quantity > 1:
-                    response = f"Added {quantity} {item_data['name']}s to your order{limited_message}."
+                    response = f"Added {plural_name(item_data['name'], quantity)} to your order{limited_message}."
                 else:
                     response = f"Added {item_data['name']} to your order{limited_message}."
             
@@ -2159,10 +2253,18 @@ class HolyGuacamoleAgent(AgentBase):
                         items_to_keep.append(item_to_keep)
                 
                 # Add both combos with proper quantities
+                def _mains(word):
+                    out = []
+                    for it in removed_items:
+                        n = it["name"]
+                        if word in n.lower() and "combo" not in n.lower():
+                            out += [n] * int(it["quantity"])
+                    return out
+
                 if max_taco_combos > 0:
                     combos_to_add.append({
                         "sku": "C001",
-                        "name": "Taco Combo",
+                        "name": combo_label("Taco", _mains("taco")),
                         "description": "2 tacos (your choice) + chips & salsa + small drink",
                         "price": MENU["combos"]["C001"]["price"],
                         "quantity": max_taco_combos,
@@ -2172,7 +2274,7 @@ class HolyGuacamoleAgent(AgentBase):
                 if max_burrito_combos > 0:
                     combos_to_add.append({
                         "sku": "C002",
-                        "name": "Burrito Combo",
+                        "name": combo_label("Burrito", _mains("burrito")),
                         "description": "Any burrito + chips & salsa + small drink",
                         "price": MENU["combos"]["C002"]["price"],
                         "quantity": max_burrito_combos,
@@ -2194,7 +2296,7 @@ class HolyGuacamoleAgent(AgentBase):
                 combo_descriptions = []
                 for c in combos_to_add:
                     if c["quantity"] > 1:
-                        combo_descriptions.append(f"{c['quantity']} {c['name']}s")
+                        combo_descriptions.append(f"{plural_name(c['name'], c['quantity'])}")
                     else:
                         combo_descriptions.append(f"a {c['name']}")
                 combo_names = " and ".join(combo_descriptions)
@@ -2301,7 +2403,8 @@ class HolyGuacamoleAgent(AgentBase):
                 # Add Taco Combo(s)
                 combo = {
                     "sku": "C001",
-                    "name": "Taco Combo",
+                    "name": combo_label("Taco", [n for it in removed_items for n in [it["name"]] * int(it["quantity"])
+                                                 if "taco" in it["name"].lower()]),
                     "description": "2 tacos (your choice) + chips & salsa + small drink",
                     "price": MENU["combos"]["C001"]["price"],
                     "quantity": max_combos,
@@ -2386,7 +2489,8 @@ class HolyGuacamoleAgent(AgentBase):
                 # Add Burrito Combo(s)
                 combo = {
                     "sku": "C002",
-                    "name": "Burrito Combo",
+                    "name": combo_label("Burrito", [n for it in removed_items for n in [it["name"]] * int(it["quantity"])
+                                                    if "burrito" in it["name"].lower()]),
                     "description": "Any burrito + chips & salsa + small drink",
                     "price": MENU["combos"]["C002"]["price"],
                     "quantity": max_combos,
@@ -2407,7 +2511,7 @@ class HolyGuacamoleAgent(AgentBase):
             
             # Build response
             if combo["quantity"] > 1:
-                combo_text = f"{combo['quantity']} {combo['name']}s"
+                combo_text = f"{plural_name(combo['name'], combo['quantity'])}"
             else:
                 combo_text = f"the {combo['name']}"
             
