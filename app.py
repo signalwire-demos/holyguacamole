@@ -21,10 +21,147 @@ from dotenv import load_dotenv
 from fastapi.responses import JSONResponse, Response
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
 from signalwire.rest import RestClient
 
 # Load environment variables from .env file (for local development)
 load_dotenv()
+
+
+def spoken_result(response):
+    """A function result after which the model must answer in words.
+
+    Without it the model may call another function straight after a result,
+    and some models chain on with nobody speaking: confirm the order, take
+    payment, end the call. back_to_back_functions(False) sends the next
+    request with tool_choice "none", so the result is followed by speech and
+    the next function waits for the customer.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions(False)
+
+
+def chainable_result(response):
+    """A function result the model may follow with another call at once.
+
+    For the order-editing functions: "two tacos and a drink" is one call per
+    item, and "I only want a burrito" is cancel_order then add_item. The
+    chaining setting lasts for the call, so after any spoken_result these
+    turn it back on, or every item after the first would wait for another
+    turn.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions("forever")
+
+
+def latest_turns(raw_data):
+    """(customer's latest turn, the assistant turn just before it), lowercased,
+    from the transcript sent with swaig_post_conversation. None without one."""
+    log = (raw_data or {}).get("call_log")
+    if not isinstance(log, list):
+        return None
+    caller, before = None, ""
+    for entry in reversed(log):
+        if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+            continue
+        role = str(entry.get("role", "")).lower()
+        if caller is None and role == "user":
+            caller = entry["content"].lower()
+        elif caller is not None and role == "assistant":
+            before = entry["content"].lower()
+            break
+    return None if caller is None else (caller, before)
+
+
+# Menu items that differ from a sibling by one choice the customer has to
+# make. Models pick one when the customer only said "a drink" or "chips", so
+# the item only counts if the customer said the word that tells them apart.
+VARIANT_WORDS = {
+    "Small Drink": ("small", "16"),
+    "Large Drink": ("large", "big", "24"),
+    "Chips & Salsa": ("salsa",),
+    "Chips & Guacamole": ("guac", "guacamole"),
+}
+VARIANT_OTHER = {
+    "Small Drink": "Large Drink", "Large Drink": "Small Drink",
+    "Chips & Salsa": "Chips & Guacamole", "Chips & Guacamole": "Chips & Salsa",
+}
+VARIANT_QUESTION = {
+    "Small Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
+    "Large Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
+    "Chips & Salsa": "Chips and salsa, or chips and guacamole?",
+    "Chips & Guacamole": "Chips and salsa, or chips and guacamole?",
+}
+
+
+TACO_TYPES = {"beef": "Beef Taco", "chicken": "Chicken Taco", "bean": "Bean Taco"}
+BURRITO_TYPES = {"beef": "Beef Burrito", "chicken": "Chicken Burrito", "bean": "Bean & Cheese Burrito"}
+_COUNT = {"a": 1, "an": 1, "one": 1, "two": 2, "both": 2, "2": 2, "1": 1}
+
+
+def _plural(name, n):
+    return f"{n} {name}s" if n > 1 else name
+
+
+def plural_name(name, n):
+    """'2 Taco Combos (4 Beef Tacos)', not '2 Taco Combo (4 Beef Tacos)s'."""
+    base, sep, rest = name.partition(" (")
+    return f"{n} {base}s{sep}{rest}"
+
+
+def combo_label(kind, mains):
+    """'Taco Combo (2 Beef Tacos)' or 'Burrito Combo (Chicken Burrito)' from
+    the tacos or burritos in it, so the kitchen knows what to make."""
+    counts = {}
+    for m in mains:
+        counts[m] = counts.get(m, 0) + 1
+    inside = ", ".join(_plural(name, n) for name, n in counts.items())
+    return f"{kind} Combo ({inside})" if inside else f"{kind} Combo"
+
+
+def parse_combo_choice(kind, choice):
+    """The tacos (two) or burrito (one) named in `choice`, or None when it
+    doesn't say exactly that. 'beef' or 'beef tacos' is two beef tacos;
+    'beef and chicken' is one of each; 'two chicken' is two chicken."""
+    text = (choice or "").lower()
+    types = TACO_TYPES if kind == "Taco" else BURRITO_TYPES
+    found = re.findall(r"(?:\b(a|an|one|two|both|1|2)\s+)?\b(beef|chicken|bean)", text)
+    if not found:
+        return None
+    if kind == "Burrito":
+        return [types[found[0][1]]] if len({t for _, t in found}) == 1 else None
+    if len(found) == 1:
+        n = _COUNT.get(found[0][0], 2)
+        return [types[found[0][1]]] * 2 if n == 2 else None
+    if len(found) == 2 and all(_COUNT.get(c, 1) == 1 for c, _ in found):
+        return [types[found[0][1]], types[found[1][1]]]
+    return None
+
+
+def said_words(words, raw_data):
+    """Whether the customer said every one of `words` in their latest turn.
+    True when there is no transcript to check."""
+    turns = latest_turns(raw_data)
+    if turns is None:
+        return True
+    return all(re.search(r"\b%s" % re.escape(w), turns[0]) for w in words)
+
+
+def chose_variant(item_name, raw_data):
+    """Whether the customer chose this variant (small, not large; salsa, not
+    guacamole) in their latest turn, or said yes to Sigmond offering exactly
+    it. True for other items, and when there is no transcript to check."""
+    words = VARIANT_WORDS.get(item_name)
+    turns = latest_turns(raw_data)
+    if not words or turns is None:
+        return True
+    caller, before = turns
+    if any(re.search(r"\b%s" % re.escape(w), caller) for w in words):
+        return True
+    # A yes to Sigmond offering exactly this one ("Want a large drink?"),
+    # not to "small or large?".
+    other = VARIANT_WORDS[VARIANT_OTHER[item_name]]
+    def mentions(text, ws):
+        return any(re.search(r"\b%s" % re.escape(w), text) for w in ws)
+    return mentions(before, words) and not mentions(before, other)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging Configuration
@@ -495,8 +632,11 @@ class HolyGuacamoleAgent(AgentBase):
         # when they talk over the agent); set it explicitly so the intent is
         # documented in the rendered SWML rather than relying on the default.
         self.set_params({
-            "ai_model": "gpt-4.1-mini",
+            "ai_model": "gpt-6-luna",
             "transparent_barge": True,
+            # The transcript on every SWAIG request, so add_item can check a
+            # drink size or chip choice against what the customer said.
+            "swaig_post_conversation": True,
             # Recording + AI disclosure, spoken VERBATIM by the platform rather
             # than by the LLM. A compliance notice must not depend on the model
             # choosing to say it (it demonstrably skips prompt instructions).
@@ -566,7 +706,7 @@ class HolyGuacamoleAgent(AgentBase):
             ]) \
             .set_step_criteria("Customer has started ordering") \
             .set_functions(["add_item"]) \
-            .set_valid_steps(["taking_order"])
+            .set_valid_steps([])
         
         # TAKING ORDER STATE - Main ordering phase  
         default_context.add_step("taking_order") \
@@ -601,7 +741,7 @@ class HolyGuacamoleAgent(AgentBase):
                 "When customer is done: CALL finalize_order function",
                 "Acknowledge items briefly (don't read back the entire order)",
                 "💡 COMBO UPGRADES: If add_item response includes 'Great news!' about a combo:",
-                "  - This means a money-saving combo is available",
+                "  - This means a money-saving combo is available: offer it, then wait for the customer's answer",
                 "  - If customer says 'yes', 'sure', 'okay', 'upgrade' or agrees: CALL upgrade_to_combo",
                 "  - Determine combo type from the suggestion (taco, burrito, or both)",
                 "  - If response mentions TWO combos, use combo_type='both'",
@@ -609,7 +749,7 @@ class HolyGuacamoleAgent(AgentBase):
             ]) \
             .set_step_criteria("Customer says they're done ordering") \
             .set_functions(["add_item", "remove_item", "modify_quantity", "review_order", "finalize_order", "upgrade_to_combo", "cancel_order"]) \
-            .set_valid_steps(["confirming_order"])
+            .set_valid_steps([])
         
         # CONFIRMING ORDER STATE
         default_context.add_step("confirming_order") \
@@ -619,12 +759,12 @@ class HolyGuacamoleAgent(AgentBase):
                 "DO NOT read back the items - they can see them",
                 "Just ask if the order on screen looks correct",
                 "If they confirm, use process_payment",
-                "If they want changes, use add_item or remove_item",
+                "If they want changes, use add_item, remove_item or modify_quantity",
                 "Only mention the total price, not individual items"
             ]) \
             .set_step_criteria("Order is confirmed as correct") \
-            .set_functions(["process_payment", "add_item", "remove_item", "upgrade_to_combo", "cancel_order"]) \
-            .set_valid_steps(["payment_processing", "taking_order"])
+            .set_functions(["process_payment", "add_item", "remove_item", "modify_quantity", "upgrade_to_combo", "cancel_order"]) \
+            .set_valid_steps([])
         
         # PAYMENT PROCESSING STATE
         default_context.add_step("payment_processing") \
@@ -634,11 +774,11 @@ class HolyGuacamoleAgent(AgentBase):
                 "Total: $${global_data.order_state.total}",
                 "Tell them to pull forward to the first window",
                 "Thank them for their order",
-                "Call complete_order to finish"
+                "When they reply, call complete_order to finish"
             ]) \
             .set_step_criteria("Payment instructions given") \
             .set_functions(["complete_order"]) \
-            .set_valid_steps(["order_complete"])
+            .set_valid_steps([])
         
         # ORDER COMPLETE STATE
         default_context.add_step("order_complete") \
@@ -649,7 +789,7 @@ class HolyGuacamoleAgent(AgentBase):
                 "If they want another order, use new_order"
             ]) \
             .set_functions(["new_order"]) \
-            .set_valid_steps(["greeting"])
+            .set_valid_steps([])
         
         # Helper functions
         def get_order_state(raw_data):
@@ -945,6 +1085,25 @@ class HolyGuacamoleAgent(AgentBase):
             
             return None
         
+        def combo_hint(items, item_name):
+            """For the drink-size or chips question: when choosing small, or
+            salsa, would make a combo that saves money, say so - otherwise a
+            customer who says 'large' loses the combo without knowing."""
+            want = {"Small Drink", "Large Drink"} if "Drink" in item_name else {"Chips & Salsa", "Chips & Guacamole"}
+            cheap = "Small Drink" if "Drink" in item_name else "Chips & Salsa"
+            other = "Chips & Salsa" if "Drink" in item_name else "Small Drink"
+            names = [i["name"] for i in items]
+            extra = [cheap] + ([] if other in names else [other])
+            trial = list(items) + [{"name": n, "quantity": 1, "price": next(
+                d["price"] for c in MENU.values() for d in c.values() if d["name"] == n)} for n in extra]
+            pitch = check_combo_opportunity(trial)
+            m = re.search(r"to an? (Taco|Burrito) Combo and save you (.+?)!", pitch or "")
+            if not m:
+                return ""
+            what = "A small one" if cheap == "Small Drink" else "Chips and salsa"
+            plus = "" if other in names else (" with chips and salsa" if other == "Chips & Salsa" else " with a small drink")
+            return f" {what}{plus} makes it a {m.group(1)} Combo and saves you {m.group(2)}."
+
         def find_menu_item(item_name):
             """Find item in menu by name with TF-IDF vector matching or fuzzy matching"""
             item_lower = item_name.lower().strip()
@@ -1114,10 +1273,18 @@ class HolyGuacamoleAgent(AgentBase):
                         "description": "How many of this item to add. Use the exact number the customer said: 'two beef tacos' -> 2, 'a couple waters' -> 2, 'a few burritos' -> 3. If they name an item with no number, use 1.",
                         "minimum": 1,
                         "maximum": 10
+                    },
+                    "combo_choice": {
+                        "type": "string",
+                        "description": "Only for a Taco Combo or Burrito Combo: what the customer said goes in it - two tacos ('beef and chicken', 'two beef') or one burrito ('chicken'). Leave it out if they haven't said; the tool asks."
                     }
                 },
                 "required": ["item_name", "quantity"]
-            }
+            },
+            # No semantic gate. The same gate on the coffee-shop demo refused
+            # items customers had plainly asked for, including the second and
+            # third of a three-item order, while catching nothing; an added
+            # item is undone by remove_item, and process_payment is gated.
         )
         def add_item(args, raw_data):
             """Add item to order"""
@@ -1160,7 +1327,9 @@ class HolyGuacamoleAgent(AgentBase):
             # add_item("cheeseburger") answered "Okay!" and the model could tell
             # the customer it was added.
             _call_id = (raw_data or {}).get("call_id") or "unknown"
-            _sig = f"{item_name.strip().lower()}|{quantity}"
+            # The combo choice is part of the order: a beef-and-chicken Taco
+            # Combo then a two-bean one is two combos, not a duplicate.
+            _sig = f"{item_name.strip().lower()}|{quantity}|{(args.get('combo_choice') or '').strip().lower()}"
 
             def _claim_dedup_slot():
                 with swaig_mutation_lock:
@@ -1185,7 +1354,7 @@ class HolyGuacamoleAgent(AgentBase):
                     print(f"[DEBUG] add_item deduped rapid duplicate: {_sig} (call {_call_id})", flush=True)
                     # Replay what the first call actually said, so the model and
                     # the customer hear a consistent answer.
-                    return SwaigFunctionResult(_prev.get("response") or "Okay!")
+                    return chainable_result(_prev.get("response") or "Okay!")
 
             # Enforce reasonable limits
             MAX_ITEMS_PER_TYPE = 20  # Max 20 of any single item
@@ -1201,6 +1370,25 @@ class HolyGuacamoleAgent(AgentBase):
             
             # Find the item in menu
             sku, item_data, category = find_menu_item(item_name)
+
+            # "A drink" or "chips" with a size or dip the model picked: ask,
+            # and say so if the cheaper choice would make a combo.
+            if sku and not chose_variant(item_data["name"], raw_data):
+                return spoken_result(VARIANT_QUESTION[item_data["name"]]
+                                     + combo_hint(order_state["items"], item_data["name"]))
+
+            # A combo is "2 tacos (your choice)" or "any burrito": the order
+            # has to say which, and only the customer can choose.
+            if sku in ("C001", "C002"):
+                kind = "Taco" if sku == "C001" else "Burrito"
+                mains = parse_combo_choice(kind, args.get("combo_choice"))
+                if not mains or not said_words(
+                        {m.split()[0].lower().replace("&", "") for m in mains}, raw_data):
+                    return spoken_result(
+                        "Which two tacos for the Taco Combo? We have beef, chicken and bean."
+                        if kind == "Taco" else
+                        "Which burrito for the Burrito Combo? We have beef, chicken, and bean and cheese.")
+                item_data = dict(item_data, name=combo_label(kind, mains))
             
             if not sku:
                 # A bare category word ("a taco", "a burrito") is ambiguous, not
@@ -1214,15 +1402,15 @@ class HolyGuacamoleAgent(AgentBase):
                             & {w for word in d["name"].lower().replace("&", " ").split()
                                for w in singular_forms(word)}]
                 if len(_matches) > 1:
-                    return SwaigFunctionResult(
+                    return chainable_result(
                         f"We have a few {item_name.strip().lower()} options - "
                         "which one would you like? They're on the menu on your screen.")
-                return SwaigFunctionResult(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
+                return chainable_result(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
             
             # Check current total items
             current_total_items = sum(item["quantity"] for item in order_state["items"])
             if current_total_items >= MAX_TOTAL_ITEMS:
-                return SwaigFunctionResult(f"Your order already has {current_total_items} items, which is our maximum. Please remove some items if you'd like to add more.")
+                return chainable_result(f"Your order already has {current_total_items} items, which is our maximum. Please remove some items if you'd like to add more.")
             
             # Check if adding would exceed total limit
             if current_total_items + quantity > MAX_TOTAL_ITEMS:
@@ -1232,7 +1420,8 @@ class HolyGuacamoleAgent(AgentBase):
             # Check if item already in order
             existing_item = None
             for order_item in order_state["items"]:
-                if order_item["sku"] == sku:
+                # Name too: two Taco Combos with different tacos are two lines.
+                if order_item["sku"] == sku and order_item["name"] == item_data["name"]:
                     existing_item = order_item
                     break
             
@@ -1242,7 +1431,7 @@ class HolyGuacamoleAgent(AgentBase):
                 if new_quantity > MAX_ITEMS_PER_TYPE:
                     allowed_add = MAX_ITEMS_PER_TYPE - existing_item["quantity"]
                     if allowed_add <= 0:
-                        return SwaigFunctionResult(f"You already have {existing_item['quantity']} {item_data['name']}s, which is the maximum of {MAX_ITEMS_PER_TYPE} per item type.")
+                        return chainable_result(f"You already have {plural_name(item_data['name'], existing_item['quantity'])}, which is the maximum of {MAX_ITEMS_PER_TYPE} per item type.")
                     quantity = allowed_add
                     new_quantity = MAX_ITEMS_PER_TYPE
                     limited_message = f" (Limited to {MAX_ITEMS_PER_TYPE} total per item type)"
@@ -1258,7 +1447,7 @@ class HolyGuacamoleAgent(AgentBase):
                 remaining_value = MAX_ORDER_VALUE - sum(item["total"] for item in order_state["items"])
                 max_quantity_by_value = int(remaining_value / item_data["price"])
                 if max_quantity_by_value <= 0:
-                    return SwaigFunctionResult(f"Adding this would exceed our {dollars_to_words(MAX_ORDER_VALUE)} order limit. Your current subtotal is {dollars_to_words(order_state['subtotal'])}.")
+                    return chainable_result(f"Adding this would exceed our {dollars_to_words(MAX_ORDER_VALUE)} order limit. Your current subtotal is {dollars_to_words(order_state['subtotal'])}.")
                 quantity = min(quantity, max_quantity_by_value)
                 limited_message = f" (Limited to {quantity} to stay within {dollars_to_words(MAX_ORDER_VALUE)} order limit)"
             
@@ -1284,7 +1473,7 @@ class HolyGuacamoleAgent(AgentBase):
                 order_state["items"].append(new_item)
                 
                 if quantity > 1:
-                    response = f"Added {quantity} {item_data['name']}s to your order{limited_message}."
+                    response = f"Added {plural_name(item_data['name'], quantity)} to your order{limited_message}."
                 else:
                     response = f"Added {item_data['name']} to your order{limited_message}."
             
@@ -1312,7 +1501,7 @@ class HolyGuacamoleAgent(AgentBase):
                 order_state["last_combo_pitch"] = None
             
             _remember_response(response)
-            result = SwaigFunctionResult(response)
+            result = chainable_result(response)
             save_order_state(result, order_state, global_data)
 
             # Send event to UI with all calculated values
@@ -1433,7 +1622,7 @@ class HolyGuacamoleAgent(AgentBase):
                         item_index, target_item = (plain or candidates)[0]
             
             if not target_item:
-                return SwaigFunctionResult(f"You don't have {item_name} in your order.")
+                return chainable_result(f"You don't have {item_name} in your order.")
             
             # Handle quantity removal
             item_completely_removed = False
@@ -1474,7 +1663,7 @@ class HolyGuacamoleAgent(AgentBase):
             else:
                 response += " Your order is now empty."
             
-            result = SwaigFunctionResult(response)
+            result = chainable_result(response)
             save_order_state(result, order_state, global_data)
             
             # Send event to UI based on whether item was completely removed
@@ -1582,7 +1771,7 @@ class HolyGuacamoleAgent(AgentBase):
                             # spoken). Refuse the change instead. add_item already
                             # guards this; modify_quantity didn't.
                             if max_quantity_by_value <= 0:
-                                return SwaigFunctionResult(
+                                return chainable_result(
                                     f"That would put the order over our {dollars_to_words(MAX_ORDER_VALUE)} limit, "
                                     f"so I left {order_item['name']} as it was.")
                             new_quantity = max_quantity_by_value
@@ -1595,7 +1784,7 @@ class HolyGuacamoleAgent(AgentBase):
                     break
             
             if not modified_item:
-                return SwaigFunctionResult(f"You don't have {item_name} in your order.")
+                return chainable_result(f"You don't have {item_name} in your order.")
             
             # Recalculate totals
             order_state["subtotal"], order_state["tax"], order_state["total"] = calculate_totals(order_state["items"])
@@ -1604,7 +1793,7 @@ class HolyGuacamoleAgent(AgentBase):
             if order_state["total"] > 0:
                 response += f" Your new total is {dollars_to_words(order_state['total'])}."
             
-            result = SwaigFunctionResult(response)
+            result = chainable_result(response)
             save_order_state(result, order_state, global_data)
             
             # Send event to UI
@@ -1636,12 +1825,12 @@ class HolyGuacamoleAgent(AgentBase):
             order_state, global_data = get_order_state(raw_data)
             
             if not order_state["items"]:
-                return SwaigFunctionResult("Your order is empty. What would you like to order?")
+                return spoken_result("Your order is empty. What would you like to order?")
             
             # Just give the total - they can see the details on screen
             response = f"Your current total is {dollars_to_words(order_state['total'])}. You can see your order on the screen."
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             
             # Send complete order to UI
             result.swml_user_event({
@@ -1669,12 +1858,12 @@ class HolyGuacamoleAgent(AgentBase):
             order_state, global_data = get_order_state(raw_data)
             
             if not order_state["items"]:
-                return SwaigFunctionResult("Your order is empty. Please add some items first!")
+                return spoken_result("Your order is empty. Please add some items first!")
             
             # Simple confirmation - they can see the order on screen
             response = f"Alright, your total comes to {dollars_to_words(order_state['total'])}. Does everything on the screen look correct?"
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             save_order_state(result, order_state, global_data)
             
             # Move to confirming state
@@ -1700,7 +1889,24 @@ class HolyGuacamoleAgent(AgentBase):
                 "type": "object",
                 "properties": {},
                 "required": []
-            }
+            },
+            # remove_item can chain into another call, and process_payment is
+            # offered in the same step, so the model could take payment before
+            # the customer has agreed to the order. A decision model checks,
+            # before the platform runs it, that the customer said yes.
+            gates=[SemanticGate(
+                "In `conversation`, did the customer's most recent turn agree "
+                "that the order is right and ready to pay for, either by saying "
+                "so or by saying yes when Sigmond had just read the order back "
+                "and asked whether it's correct?",
+                threshold=0.8,
+                on_fail=SwaigFunctionResult(
+                    "process_payment was not run: the customer hasn't agreed to the order."
+                ).back_to_back_functions(False),
+                true_means="The customer confirmed the order is correct and ready to pay.",
+                false_means="The customer hasn't answered the read-back, asked for a change, or said no.",
+                id="customer_confirmed_order",
+            )]
         )
         def process_payment(args, raw_data):
             """Process payment and generate order number"""
@@ -1711,7 +1917,7 @@ class HolyGuacamoleAgent(AgentBase):
             # saying "yes, that's right" would otherwise assign an order number
             # and announce a zero-dollar total.
             if not order_state["items"]:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     "It looks like your order is empty. Let's add something first - "
                     "what would you like?")
                 result.swml_change_step("taking_order")
@@ -1724,7 +1930,7 @@ class HolyGuacamoleAgent(AgentBase):
             response += f"Your total is {dollars_to_words(order_state['total'])}.\n\n"
             response += "Please pull forward to the first window to pay."
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             save_order_state(result, order_state, global_data)
             
             # Move to payment processing
@@ -1759,7 +1965,7 @@ class HolyGuacamoleAgent(AgentBase):
             # Once the order is finished, just re-acknowledge instead of
             # re-emitting the completion event / re-clearing state.
             if order_state.get("completed") and order_number:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"Order number {order_number_to_words(order_number)} is all set. Have a great day!")
 
             # The model sometimes jumps straight here and skips process_payment
@@ -1797,7 +2003,7 @@ class HolyGuacamoleAgent(AgentBase):
             order_state["item_count"] = 0
             # Keep order_number to display it
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             save_order_state(result, order_state, global_data)
             
             # Move to complete state
@@ -1846,13 +2052,13 @@ class HolyGuacamoleAgent(AgentBase):
                 # Stay in taking_order for "never mind, I just want X" scenarios
                 # (no step change needed)
                 response = "Alright, I've cleared everything. What would you like?"
-                result = SwaigFunctionResult(response)
+                result = chainable_result(response)
                 save_order_state(result, order_state, global_data)
             else:
                 # From confirming_order, go back to taking a fresh order
                 # (greeting is not a valid transition from confirming_order)
                 response = "Order cancelled. How can I help you today?"
-                result = SwaigFunctionResult(response)
+                result = chainable_result(response)
                 save_order_state(result, order_state, global_data)
                 result.swml_change_step("taking_order")
             
@@ -1893,7 +2099,7 @@ class HolyGuacamoleAgent(AgentBase):
             
             response = "Welcome back to Holy Guacamole! What can I get started for you?"
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             save_order_state(result, order_state, global_data)
             
             # Go to greeting
@@ -1919,7 +2125,24 @@ class HolyGuacamoleAgent(AgentBase):
                     }
                 },
                 "required": ["combo_type"]
-            }
+            },
+            # add_item's result carries the combo offer, and the model may
+            # call a function straight after add_item, so it could take the
+            # upgrade before the customer has heard the offer. A decision
+            # model checks, before the platform runs it, that the customer
+            # asked for it or accepted it.
+            gates=[SemanticGate(
+                "In `conversation`, did the customer's most recent turn ask for "
+                "the combo upgrade given as `combo_type` in `proposed_function`, "
+                "or say yes when Sigmond had just offered exactly that upgrade?",
+                threshold=0.8,
+                on_fail=SwaigFunctionResult(
+                    "upgrade_to_combo was not run: the customer hasn't accepted that upgrade."
+                ).back_to_back_functions(False),
+                true_means="The customer asked for this upgrade, or said yes to Sigmond offering it.",
+                false_means="The customer hasn't heard the offer or answered it, or declined, or asked for a different combo.",
+                id="customer_accepted_combo",
+            )]
         )
         def upgrade_to_combo(args, raw_data):
             """Replace individual items with a combo meal to save money"""
@@ -1950,7 +2173,7 @@ class HolyGuacamoleAgent(AgentBase):
                 # the "both" path didn't, and it produced the nonsense response
                 # "I've upgraded your order to , saving you zero dollars!".
                 if max_taco_combos == 0 and max_burrito_combos == 0:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         "You don't have the right items for a combo yet. A Taco Combo needs "
                         "2 tacos, chips & salsa and a small drink; a Burrito Combo needs a "
                         "burrito, chips & salsa and a small drink. Want me to add what's missing?")
@@ -2030,10 +2253,18 @@ class HolyGuacamoleAgent(AgentBase):
                         items_to_keep.append(item_to_keep)
                 
                 # Add both combos with proper quantities
+                def _mains(word):
+                    out = []
+                    for it in removed_items:
+                        n = it["name"]
+                        if word in n.lower() and "combo" not in n.lower():
+                            out += [n] * int(it["quantity"])
+                    return out
+
                 if max_taco_combos > 0:
                     combos_to_add.append({
                         "sku": "C001",
-                        "name": "Taco Combo",
+                        "name": combo_label("Taco", _mains("taco")),
                         "description": "2 tacos (your choice) + chips & salsa + small drink",
                         "price": MENU["combos"]["C001"]["price"],
                         "quantity": max_taco_combos,
@@ -2043,7 +2274,7 @@ class HolyGuacamoleAgent(AgentBase):
                 if max_burrito_combos > 0:
                     combos_to_add.append({
                         "sku": "C002",
-                        "name": "Burrito Combo",
+                        "name": combo_label("Burrito", _mains("burrito")),
                         "description": "Any burrito + chips & salsa + small drink",
                         "price": MENU["combos"]["C002"]["price"],
                         "quantity": max_burrito_combos,
@@ -2065,14 +2296,14 @@ class HolyGuacamoleAgent(AgentBase):
                 combo_descriptions = []
                 for c in combos_to_add:
                     if c["quantity"] > 1:
-                        combo_descriptions.append(f"{c['quantity']} {c['name']}s")
+                        combo_descriptions.append(f"{plural_name(c['name'], c['quantity'])}")
                     else:
                         combo_descriptions.append(f"a {c['name']}")
                 combo_names = " and ".join(combo_descriptions)
                 response = f"Awesome! I've upgraded your order to {combo_names}, saving you {dollars_to_words(savings)}!"
                 response += f" Your new total is {dollars_to_words(order_state['total'])}."
                 
-                result = SwaigFunctionResult(response)
+                result = spoken_result(response)
                 save_order_state(result, order_state, global_data)
                 
                 # Send event
@@ -2105,7 +2336,7 @@ class HolyGuacamoleAgent(AgentBase):
                 max_combos = min(taco_count // 2, chips_count, drink_count)
                 
                 if max_combos <= 0:
-                    return SwaigFunctionResult("You don't have enough items for a Taco Combo. You need 2 tacos, chips & salsa, and a small drink.")
+                    return spoken_result("You don't have enough items for a Taco Combo. You need 2 tacos, chips & salsa, and a small drink.")
                 
                 # Track how many of each item we need to remove
                 tacos_to_remove = max_combos * 2
@@ -2172,7 +2403,8 @@ class HolyGuacamoleAgent(AgentBase):
                 # Add Taco Combo(s)
                 combo = {
                     "sku": "C001",
-                    "name": "Taco Combo",
+                    "name": combo_label("Taco", [n for it in removed_items for n in [it["name"]] * int(it["quantity"])
+                                                 if "taco" in it["name"].lower()]),
                     "description": "2 tacos (your choice) + chips & salsa + small drink",
                     "price": MENU["combos"]["C001"]["price"],
                     "quantity": max_combos,
@@ -2190,7 +2422,7 @@ class HolyGuacamoleAgent(AgentBase):
                 max_combos = min(burrito_count, chips_count, drink_count)
                 
                 if max_combos <= 0:
-                    return SwaigFunctionResult("You don't have enough items for a Burrito Combo. You need a burrito, chips & salsa, and a small drink.")
+                    return spoken_result("You don't have enough items for a Burrito Combo. You need a burrito, chips & salsa, and a small drink.")
                 
                 # Track how many of each item we need to remove
                 burritos_to_remove = max_combos
@@ -2257,14 +2489,15 @@ class HolyGuacamoleAgent(AgentBase):
                 # Add Burrito Combo(s)
                 combo = {
                     "sku": "C002",
-                    "name": "Burrito Combo",
+                    "name": combo_label("Burrito", [n for it in removed_items for n in [it["name"]] * int(it["quantity"])
+                                                    if "burrito" in it["name"].lower()]),
                     "description": "Any burrito + chips & salsa + small drink",
                     "price": MENU["combos"]["C002"]["price"],
                     "quantity": max_combos,
                     "total": round(MENU["combos"]["C002"]["price"] * max_combos, 2)
                 }
             else:
-                return SwaigFunctionResult("I can only upgrade to taco or burrito combos.")
+                return spoken_result("I can only upgrade to taco or burrito combos.")
             
             # Calculate savings
             removed_total = sum(item["total"] for item in removed_items)
@@ -2278,7 +2511,7 @@ class HolyGuacamoleAgent(AgentBase):
             
             # Build response
             if combo["quantity"] > 1:
-                combo_text = f"{combo['quantity']} {combo['name']}s"
+                combo_text = f"{plural_name(combo['name'], combo['quantity'])}"
             else:
                 combo_text = f"the {combo['name']}"
             
@@ -2288,7 +2521,7 @@ class HolyGuacamoleAgent(AgentBase):
                 response = f"I've upgraded your order to {combo_text}."
             response += f" Your new total is {dollars_to_words(order_state['total'])}."
             
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             save_order_state(result, order_state, global_data)
             
             # Send comprehensive event to UI
