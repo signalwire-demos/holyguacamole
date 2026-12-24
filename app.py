@@ -51,6 +51,65 @@ def chainable_result(response):
     """
     return SwaigFunctionResult(response).back_to_back_functions("forever")
 
+
+def latest_turns(raw_data):
+    """(customer's latest turn, the assistant turn just before it), lowercased,
+    from the transcript sent with swaig_post_conversation. None without one."""
+    log = (raw_data or {}).get("call_log")
+    if not isinstance(log, list):
+        return None
+    caller, before = None, ""
+    for entry in reversed(log):
+        if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+            continue
+        role = str(entry.get("role", "")).lower()
+        if caller is None and role == "user":
+            caller = entry["content"].lower()
+        elif caller is not None and role == "assistant":
+            before = entry["content"].lower()
+            break
+    return None if caller is None else (caller, before)
+
+
+# Menu items that differ from a sibling by one choice the customer has to
+# make. Models pick one when the customer only said "a drink" or "chips", so
+# the item only counts if the customer said the word that tells them apart.
+VARIANT_WORDS = {
+    "Small Drink": ("small", "16"),
+    "Large Drink": ("large", "big", "24"),
+    "Chips & Salsa": ("salsa",),
+    "Chips & Guacamole": ("guac", "guacamole"),
+}
+VARIANT_OTHER = {
+    "Small Drink": "Large Drink", "Large Drink": "Small Drink",
+    "Chips & Salsa": "Chips & Guacamole", "Chips & Guacamole": "Chips & Salsa",
+}
+VARIANT_QUESTION = {
+    "Small Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
+    "Large Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
+    "Chips & Salsa": "Chips and salsa, or chips and guacamole?",
+    "Chips & Guacamole": "Chips and salsa, or chips and guacamole?",
+}
+
+
+def chose_variant(item_name, raw_data):
+    """Whether the customer chose this variant (small, not large; salsa, not
+    guacamole) in their latest turn, or said yes to Sigmond offering exactly
+    it. True for other items, and when there is no transcript to check."""
+    words = VARIANT_WORDS.get(item_name)
+    turns = latest_turns(raw_data)
+    if not words or turns is None:
+        return True
+    caller, before = turns
+    if any(re.search(r"\b%s" % re.escape(w), caller) for w in words):
+        return True
+    # A yes to Sigmond offering exactly this one ("Want a large drink?"),
+    # not to "small or large?".
+    other = VARIANT_WORDS[VARIANT_OTHER[item_name]]
+    def mentions(text, ws):
+        return any(re.search(r"\b%s" % re.escape(w), text) for w in ws)
+    return mentions(before, words) and not mentions(before, other)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging Configuration
 # ─────────────────────────────────────────────────────────────────────────────
@@ -522,6 +581,9 @@ class HolyGuacamoleAgent(AgentBase):
         self.set_params({
             "ai_model": "gpt-6-luna",
             "transparent_barge": True,
+            # The transcript on every SWAIG request, so add_item can check a
+            # drink size or chip choice against what the customer said.
+            "swaig_post_conversation": True,
             # Recording + AI disclosure, spoken VERBATIM by the platform rather
             # than by the LLM. A compliance notice must not depend on the model
             # choosing to say it (it demonstrably skips prompt instructions).
@@ -1143,24 +1205,10 @@ class HolyGuacamoleAgent(AgentBase):
                 },
                 "required": ["item_name", "quantity"]
             },
-            # The greeting step's only function, and one the model may call
-            # again straight after a result (one call per item), so nothing
-            # else stops it adding an item nobody ordered. A decision model
-            # checks, before the platform runs it, that the customer asked
-            # for this item.
-            gates=[SemanticGate(
-                "In `conversation`, did the customer's most recent turn ask for "
-                "the menu item given as `item_name` in `proposed_function`, in "
-                "any wording that means that item, or agree when Sigmond had "
-                "just asked them to confirm exactly that item?",
-                threshold=0.8,
-                on_fail=SwaigFunctionResult(
-                    "add_item was not run: the customer hasn't asked for that item."
-                ).back_to_back_functions(False),
-                true_means="The customer asked for this item just now, or said yes to Sigmond reading it back. The quantity isn't judged here.",
-                false_means="The customer hasn't spoken since being asked, or asked for something else, or the item comes from an earlier turn.",
-                id="customer_asked_for_item",
-            )]
+            # No semantic gate. The same gate on the coffee-shop demo refused
+            # items customers had plainly asked for, including the second and
+            # third of a three-item order, while catching nothing; an added
+            # item is undone by remove_item, and process_payment is gated.
         )
         def add_item(args, raw_data):
             """Add item to order"""
@@ -1244,6 +1292,10 @@ class HolyGuacamoleAgent(AgentBase):
             
             # Find the item in menu
             sku, item_data, category = find_menu_item(item_name)
+
+            # "A drink" or "chips" with a size or dip the model picked: ask.
+            if sku and not chose_variant(item_data["name"], raw_data):
+                return spoken_result(VARIANT_QUESTION[item_data["name"]])
             
             if not sku:
                 # A bare category word ("a taco", "a burrito") is ambiguous, not
