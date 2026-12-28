@@ -52,6 +52,19 @@ def chainable_result(response):
     return SwaigFunctionResult(response).back_to_back_functions("forever")
 
 
+def ask_aloud(question):
+    """Speak a question built from the menu word for word with the say action,
+    so the options the customer hears come from code, not from the model's
+    retelling. The model is told the question was asked and to wait.
+    Chaining stays on so the rest of a multi-item sentence is still added."""
+    return (SwaigFunctionResult(
+                tool_result=f'Asked the customer, word for word: "{question}"',
+                tool_prompt="The customer has already heard this question. Do not repeat "
+                            "or rephrase it and do not answer it yourself. Wait for their answer.")
+            .back_to_back_functions("forever")
+            .say(question))
+
+
 def latest_turns(raw_data):
     """(customer's latest turn, the assistant turn just before it), lowercased,
     from the transcript sent with swaig_post_conversation. None without one."""
@@ -1374,8 +1387,8 @@ class HolyGuacamoleAgent(AgentBase):
             # "A drink" or "chips" with a size or dip the model picked: ask,
             # and say so if the cheaper choice would make a combo.
             if sku and not chose_variant(item_data["name"], raw_data):
-                return spoken_result(VARIANT_QUESTION[item_data["name"]]
-                                     + combo_hint(order_state["items"], item_data["name"]))
+                return ask_aloud(VARIANT_QUESTION[item_data["name"]]
+                                 + combo_hint(order_state["items"], item_data["name"]))
 
             # A combo is "2 tacos (your choice)" or "any burrito": the order
             # has to say which, and only the customer can choose.
@@ -1384,7 +1397,7 @@ class HolyGuacamoleAgent(AgentBase):
                 mains = parse_combo_choice(kind, args.get("combo_choice"))
                 if not mains or not said_words(
                         {m.split()[0].lower().replace("&", "") for m in mains}, raw_data):
-                    return spoken_result(
+                    return ask_aloud(
                         "Which two tacos for the Taco Combo? We have beef, chicken and bean."
                         if kind == "Taco" else
                         "Which burrito for the Burrito Combo? We have beef, chicken, and bean and cheese.")
@@ -1394,17 +1407,23 @@ class HolyGuacamoleAgent(AgentBase):
                 # A bare category word ("a taco", "a burrito") is ambiguous, not
                 # unavailable - several menu items match it. Saying "we don't
                 # have that" was both wrong and confusing, so ask which one.
-                # Per the prompt's rule we don't enumerate items; the customer
-                # has the menu on screen.
+                # The options are named from the menu itself and spoken word
+                # for word, so the model never names an item on its own.
                 _matches = [d["name"] for _c, _items in MENU.items() if _c != "combos"
                             for _s, d in _items.items()
                             if singular_forms(item_name.strip().lower())
                             & {w for word in d["name"].lower().replace("&", " ").split()
                                for w in singular_forms(word)}]
+                # Bare "a drink" or "chips" matches both sizes/dips: ask the
+                # size or dip question, with the combo saving if there is one.
+                if len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION):
+                    return ask_aloud(VARIANT_QUESTION[_matches[0]]
+                                     + combo_hint(order_state["items"], _matches[0]))
                 if len(_matches) > 1:
-                    return chainable_result(
-                        f"We have a few {item_name.strip().lower()} options - "
-                        "which one would you like? They're on the menu on your screen.")
+                    _names = [n.replace("&", "and") for n in _matches]
+                    _spoken = (", ".join(_names[:-1]) + (", or " if len(_names) > 2 else " or ")
+                               + _names[-1])
+                    return ask_aloud(f"We have {_spoken}. Which one would you like?")
                 return chainable_result(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
             
             # Check current total items
