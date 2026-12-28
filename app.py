@@ -2724,8 +2724,19 @@ class HolyGuacamoleAgent(AgentBase):
             "drink", "water", "combo",
             "small", "large",
             "yes", "no", "done", "finished",
-            "add", "remove", "cancel"
+            "add", "remove", "cancel",
+            "two tacos", "two beef tacos", "two chicken tacos", "two bean tacos",
+            "the small", "a small", "the large",
         ])
+        # "Two beef tacos" was heard as "Blue beef tacos" and "New beef
+        # tacos" on test calls, so one taco went on and the combo was lost.
+        # Before a plural "tacos" those words can only be "two".
+        for filling in ("beef", "chicken", "bean"):
+            self.add_pattern_hint(
+                f"two {filling} tacos",
+                pattern=rf"\b(new|blue|to|too)\s+{filling}\s+tacos\b",
+                replace=f"two {filling} tacos",
+                ignore_case=True)
         
         # Set conversation parameters (video URLs will be set dynamically)
 #        self.set_param("turn_detection_timeout", "300")
