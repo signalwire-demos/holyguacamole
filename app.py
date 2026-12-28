@@ -152,6 +152,50 @@ def parse_combo_choice(kind, choice):
     return None
 
 
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten".split())}
+
+
+def said_quantity(raw_data, item_name):
+    """How many of this item the customer said in their latest turn: a number,
+    or -1 for "all"/"both"/"every", said within three words before the item
+    ("one taco", "two of the tacos", "all the tacos"). None when they named no
+    amount for it (or no transcript), so the model's value stands. "Take off
+    one taco" must not remove both; "two burritos and a taco" is not two tacos."""
+    turns = latest_turns(raw_data)
+    if turns is None:
+        return None
+    item = "|".join(sorted({re.escape(f) for w in re.findall(r"[a-z]+", item_name.lower())
+                            if len(w) >= 3 and w != "combo"
+                            for f in singular_forms(w) | {w + "s", w + "es"}}, key=len, reverse=True))
+    if not item:
+        return None
+    amount = r"all|both|every|everything|\d+|" + "|".join(_NUMBER_WORDS)
+    # Between the amount and the item only fillers and the item's own words
+    # ("two of the tacos", "one beef taco"), so "two tacos and a burrito"
+    # does not count as two burritos.
+    filler = "|".join(["of", "the", "those", "these", "my", "your", "them"]
+                      + [re.escape(w) for w in re.findall(r"[a-z]+", item_name.lower())])
+    m = re.search(r"\b(%s)\b(?:\W+(?:%s)){0,3}\W+(?:%s)\b" % (amount, filler, item), turns[0])
+    if not m:
+        return None
+    a = m.group(1)
+    if a in ("all", "both", "every", "everything"):
+        return -1
+    return int(a) if a.isdigit() else _NUMBER_WORDS[a]
+
+
+def best_line(lines, item_name):
+    """Of several order lines that match (two Taco Combos with different
+    tacos), the one whose name shares the most words with what was said:
+    "the bean taco combo" is Taco Combo (2 Bean Tacos), not the first one."""
+    said = {f for w in re.findall(r"[a-z]+", item_name.lower()) for f in singular_forms(w)}
+    def score(line):
+        words = {f for w in re.findall(r"[a-z]+", line[1]["name"].lower()) for f in singular_forms(w)}
+        return len(said & words)
+    return max(lines, key=score) if lines else None
+
+
 def said_words(words, raw_data):
     """Whether the customer said every one of `words` in their latest turn.
     True when there is no transcript to check."""
@@ -1603,12 +1647,12 @@ class HolyGuacamoleAgent(AgentBase):
             item_index = None
             
             if sku:
-                # Use SKU for exact match if we found it in menu
-                for i, order_item in enumerate(order_state["items"]):
-                    if order_item["sku"] == sku:
-                        target_item = order_item
-                        item_index = i
-                        break
+                # Use SKU for exact match if we found it in menu. Two Taco
+                # Combos with different tacos share a SKU: take the one whose
+                # name matches what was said.
+                _same = [(i, oi) for i, oi in enumerate(order_state["items"]) if oi["sku"] == sku]
+                if _same:
+                    item_index, target_item = best_line(_same, item_name)
             
             # If not found by SKU, try fuzzy match on the name in the order
             if not target_item:
@@ -1617,13 +1661,15 @@ class HolyGuacamoleAgent(AgentBase):
                 # plain item over a combo: "remove the burrito" hit the
                 # "Burrito Combo" line first purely because of list order and
                 # deleted the combo the customer had just upgraded to.
+                # A combo's name lists its tacos ("Taco Combo (2 Beef Tacos)"),
+                # so "the beef taco" would match it: combos only count when
+                # the customer said "combo".
+                def _allowed(oi):
+                    return "combo" in item_lower or "combo" not in oi["name"].lower()
                 _subs = [(i, oi) for i, oi in enumerate(order_state["items"])
-                         if item_lower in oi["name"].lower()]
+                         if item_lower in oi["name"].lower() and _allowed(oi)]
                 if _subs:
-                    _plain = [c for c in _subs if "combo" not in c[1]["name"].lower()]
-                    # Only prefer a plain item when the caller didn't say "combo".
-                    _pick = (_plain or _subs)[0] if "combo" not in item_lower else _subs[0]
-                    item_index, target_item = _pick
+                    item_index, target_item = best_line(_subs, item_name)
                 
                 # If still not found, try word-level matching (e.g. "bottles"
                 # matches "Bottled Water"). This used to accept a substring hit
@@ -1640,6 +1686,8 @@ class HolyGuacamoleAgent(AgentBase):
 
                     candidates = []
                     for i, order_item in enumerate(order_state["items"]):
+                        if not _allowed(order_item):
+                            continue
                         order_name_lower = order_item["name"].lower()
                         item_forms = set()
                         for w in order_name_lower.replace("&", " ").split():
@@ -1649,15 +1697,28 @@ class HolyGuacamoleAgent(AgentBase):
                             candidates.append((i, order_item))
 
                     if candidates:
-                        # Prefer a non-combo line so "remove the burrito" takes
-                        # the Beef Burrito, not the Burrito Combo the customer
-                        # just paid to upgrade to.
-                        plain = [c for c in candidates
-                                 if "combo" not in c[1]["name"].lower()]
-                        item_index, target_item = (plain or candidates)[0]
+                        item_index, target_item = best_line(candidates, item_name)
             
             if not target_item:
+                # Inside a combo: ask before taking the whole combo off.
+                _forms = {f for w in re.findall(r"[a-z]+", item_name.lower()) if len(w) >= 4
+                          for f in singular_forms(w)}
+                for oi in order_state["items"]:
+                    # The description lists the drink and chips in it too.
+                    _words = {f for w in re.findall(
+                                  r"[a-z]+", (oi["name"] + " " + oi.get("description", "")).lower())
+                              for f in singular_forms(w)}
+                    if "combo" in oi["name"].lower() and _forms & _words:
+                        return spoken_result(
+                            f"That's part of your {oi['name']}. Do you want me to take off "
+                            "the whole combo?")
                 return chainable_result(f"You don't have {item_name} in your order.")
+
+            # How many the customer said wins over the model's number: "take
+            # off one taco" came through as quantity -1 and removed both.
+            _q = said_quantity(raw_data, item_name)
+            if _q is not None and _q != 0:
+                quantity_to_remove = _q
             
             # Handle quantity removal
             item_completely_removed = False
@@ -1769,16 +1830,20 @@ class HolyGuacamoleAgent(AgentBase):
             item_lower = item_name.lower()
             modified_item = None
             target_sku, _target_data, _target_cat = find_menu_item(item_name)
+            # Match by SKU so "taco" can't hit "Taco Combo" first, and of two
+            # Taco Combos with different tacos, take the one named.
+            _target = None
             if target_sku:
-                for order_item in order_state["items"]:
-                    if order_item["sku"] == target_sku:
-                        # Match by SKU so "taco" can't hit "Taco Combo" first.
-                        item_lower = order_item["name"].lower()
-                        break
+                _same = [(i, oi) for i, oi in enumerate(order_state["items"]) if oi["sku"] == target_sku]
+                _target = best_line(_same, item_name)
+            else:
+                _subs = [(i, oi) for i, oi in enumerate(order_state["items"])
+                         if item_lower in oi["name"].lower()
+                         and ("combo" in item_lower or "combo" not in oi["name"].lower())]
+                _target = best_line(_subs, item_name)
 
             for order_item in order_state["items"]:
-                if (target_sku and order_item["sku"] == target_sku) or \
-                   (not target_sku and item_lower in order_item["name"].lower()):
+                if _target is not None and order_item is _target[1]:
                     if new_quantity == 0:
                         # Remove item
                         order_state["items"].remove(order_item)
@@ -2070,7 +2135,17 @@ class HolyGuacamoleAgent(AgentBase):
         def cancel_order(args, raw_data):
             """Cancel and reset order"""
             order_state, global_data = get_order_state(raw_data)
-            
+
+            # It wipes the whole order, so the customer's own words have to ask
+            # for it ("cancel", "start over", "never mind", "I only want X").
+            turns = latest_turns(raw_data)
+            if turns is not None and order_state["items"] and not re.search(
+                    r"\b(cancel|start over|never ?mind|forget (it|that|everything)|scratch|"
+                    r"clear|only|just|instead|redo|from scratch)\b", turns[0]):
+                return spoken_result(
+                    "cancel_order was not run: the customer didn't ask to cancel or start over. "
+                    "Their order is unchanged.")
+
             # Reset order
             order_state["items"] = []
             order_state["total"] = 0.00
@@ -2183,7 +2258,27 @@ class HolyGuacamoleAgent(AgentBase):
             """Replace individual items with a combo meal to save money"""
             order_state, global_data = get_order_state(raw_data)
             combo_type = args["combo_type"].lower()
-            
+
+            # "I'll take the small" after the size question's combo hint: the
+            # model goes straight to the upgrade before the drink is on the
+            # order. Add the small drink or chips & salsa the customer just
+            # chose, then upgrade, instead of refusing for a missing item.
+            if combo_type in ("taco", "burrito") and latest_turns(raw_data) is not None:
+                def _n(test):
+                    return sum(i["quantity"] for i in order_state["items"]
+                               if "combo" not in i["name"].lower() and test(i["name"].lower()))
+                mains = _n(lambda n: combo_type in n)
+                if mains >= (2 if combo_type == "taco" else 1):
+                    for name, test in (("Small Drink", lambda n: "small" in n and "drink" in n),
+                                       ("Chips & Salsa", lambda n: "chips" in n and "salsa" in n)):
+                        if _n(test) == 0 and said_words(set(VARIANT_WORDS[name][:1]), raw_data):
+                            sku_, data_, _cat = find_menu_item(name)
+                            order_state["items"].append({
+                                "sku": sku_, "name": data_["name"],
+                                "description": data_.get("description", ""),
+                                "price": data_["price"], "quantity": 1,
+                                "total": round(data_["price"], 2)})
+
             # Handle "both" by upgrading both combos
             if combo_type == "both":
                 # We'll process both taco and burrito combos
