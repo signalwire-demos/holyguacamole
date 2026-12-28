@@ -57,12 +57,15 @@ def ask_aloud(question):
     so the options the customer hears come from code, not from the model's
     retelling. The model is told the question was asked and to wait.
     Chaining stays on so the rest of a multi-item sentence is still added."""
+    # The SDK's read-back pattern (signalwire.patterns.Proposal): say, then
+    # wait_for_user, so the platform waits for the customer instead of the
+    # model taking a turn of its own after the question.
     return (SwaigFunctionResult(
                 tool_result=f'Asked the customer, word for word: "{question}"',
-                tool_prompt="The customer has already heard this question. Do not repeat "
-                            "or rephrase it and do not answer it yourself. Wait for their answer.")
+                tool_prompt="Wait for the customer's answer. Do not repeat the question.")
             .back_to_back_functions("forever")
-            .say(question))
+            .say(question)
+            .wait_for_user(True))
 
 
 def latest_turns(raw_data):
@@ -167,13 +170,14 @@ def chose_variant(item_name, raw_data):
     if not words or turns is None:
         return True
     caller, before = turns
-    if any(re.search(r"\b%s" % re.escape(w), caller) for w in words):
-        return True
-    # A yes to Sigmond offering exactly this one ("Want a large drink?"),
-    # not to "small or large?".
     other = VARIANT_WORDS[VARIANT_OTHER[item_name]]
     def mentions(text, ws):
         return any(re.search(r"\b%s" % re.escape(w), text) for w in ws)
+    # Their own words, unless they named both ("small or large?").
+    if mentions(caller, words):
+        return not mentions(caller, other)
+    # A yes to Sigmond offering exactly this one ("Want a large drink?"),
+    # not to "small or large?".
     return mentions(before, words) and not mentions(before, other)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1386,6 +1390,12 @@ class HolyGuacamoleAgent(AgentBase):
 
             # "A drink" or "chips" with a size or dip the model picked: ask,
             # and say so if the cheaper choice would make a combo.
+            # The customer said the other one ("chips with guac" resolved to
+            # salsa, or "large" with Small Drink): take theirs.
+            if (sku and item_data["name"] in VARIANT_OTHER
+                    and not chose_variant(item_data["name"], raw_data)
+                    and chose_variant(VARIANT_OTHER[item_data["name"]], raw_data)):
+                sku, item_data, category = find_menu_item(VARIANT_OTHER[item_data["name"]])
             if sku and not chose_variant(item_data["name"], raw_data):
                 return ask_aloud(VARIANT_QUESTION[item_data["name"]]
                                  + combo_hint(order_state["items"], item_data["name"]))
@@ -1416,15 +1426,21 @@ class HolyGuacamoleAgent(AgentBase):
                                for w in singular_forms(word)}]
                 # Bare "a drink" or "chips" matches both sizes/dips: ask the
                 # size or dip question, with the combo saving if there is one.
-                if len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION):
+                # If the customer did say which ("Small drink."), take it from
+                # their words rather than asking again.
+                _said = [n for n in _matches if n in VARIANT_QUESTION and chose_variant(n, raw_data)]
+                if len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION) and len(_said) == 1:
+                    sku, item_data, category = find_menu_item(_said[0])
+                elif len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION):
                     return ask_aloud(VARIANT_QUESTION[_matches[0]]
                                      + combo_hint(order_state["items"], _matches[0]))
-                if len(_matches) > 1:
+                if not sku and len(_matches) > 1:
                     _names = [n.replace("&", "and") for n in _matches]
                     _spoken = (", ".join(_names[:-1]) + (", or " if len(_names) > 2 else " or ")
                                + _names[-1])
                     return ask_aloud(f"We have {_spoken}. Which one would you like?")
-                return chainable_result(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
+                if not sku:
+                    return chainable_result(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
             
             # Check current total items
             current_total_items = sum(item["quantity"] for item in order_state["items"])
