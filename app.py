@@ -52,20 +52,38 @@ def chainable_result(response):
     return SwaigFunctionResult(response).back_to_back_functions("forever")
 
 
-def ask_aloud(question):
+_asked = {}   # call_id -> the last question spoken, for a short re-ask
+
+
+def ask_aloud(question, raw_data=None, again=None, hints=()):
     """Speak a question built from the menu word for word with the say action,
     so the options the customer hears come from code, not from the model's
     retelling. The model is told the question was asked and to wait.
-    Chaining stays on so the rest of a multi-item sentence is still added."""
+    Chaining stays on so the rest of a multi-item sentence is still added.
+
+    Asked again straight after (the answer wasn't heard), it says the short
+    form `again` instead of the whole question: one call repeated a
+    thirty-word question four times. `hints` go to speech recognition for
+    the answer ("the small" was heard as "this well")."""
+    call_id = (raw_data or {}).get("call_id")
+    spoken = question
+    if call_id and again and _asked.get(call_id) == question:
+        spoken = "Sorry, I didn't catch that. " + again
+    if call_id:
+        if len(_asked) > 500:
+            _asked.clear()
+        _asked[call_id] = question
+    result = (SwaigFunctionResult(
+                  tool_result=f'Asked the customer, word for word: "{spoken}"',
+                  tool_prompt="Wait for the customer's answer. Do not repeat the question.")
+              .back_to_back_functions("forever"))
+    # Before the say: a customer talking over a say skips the actions after it.
+    if hints:
+        result.add_dynamic_hints(list(hints))
     # The SDK's read-back pattern (signalwire.patterns.Proposal): say, then
     # wait_for_user, so the platform waits for the customer instead of the
     # model taking a turn of its own after the question.
-    return (SwaigFunctionResult(
-                tool_result=f'Asked the customer, word for word: "{question}"',
-                tool_prompt="Wait for the customer's answer. Do not repeat the question.")
-            .back_to_back_functions("forever")
-            .say(question)
-            .wait_for_user(True))
+    return result.say(spoken).wait_for_user(True)
 
 
 def latest_turns(raw_data):
@@ -100,6 +118,18 @@ VARIANT_OTHER = {
     "Small Drink": "Large Drink", "Large Drink": "Small Drink",
     "Chips & Salsa": "Chips & Guacamole", "Chips & Guacamole": "Chips & Salsa",
 }
+VARIANT_AGAIN = {
+    "Small Drink": "Small or large?", "Large Drink": "Small or large?",
+    "Chips & Salsa": "Salsa or guacamole?", "Chips & Guacamole": "Salsa or guacamole?",
+}
+VARIANT_HINTS = {
+    "Small Drink": ("small", "large", "the small", "a small", "the large", "a large",
+                    "small drink", "large drink"),
+    "Chips & Salsa": ("salsa", "guacamole", "guac", "the salsa", "chips and salsa",
+                      "chips and guacamole"),
+}
+VARIANT_HINTS["Large Drink"] = VARIANT_HINTS["Small Drink"]
+VARIANT_HINTS["Chips & Guacamole"] = VARIANT_HINTS["Chips & Salsa"]
 VARIANT_QUESTION = {
     "Small Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
     "Large Drink": "Small or large drink? Small is sixteen ounces for $1.99, large is twenty-four ounces for $2.99.",
@@ -1429,6 +1459,15 @@ class HolyGuacamoleAgent(AgentBase):
             else:
                 limited_message = ""
             
+            def variant_ask(name):
+                """The size or dip question. With a combo saving to mention,
+                the ounces and prices are left out to keep it short: a long
+                question gets talked over, and the answer misheard."""
+                hint = combo_hint(order_state["items"], name)
+                q = (("Small or large drink?" if "Drink" in name else VARIANT_QUESTION[name]) + hint
+                     if hint else VARIANT_QUESTION[name])
+                return ask_aloud(q, raw_data, again=VARIANT_AGAIN[name], hints=VARIANT_HINTS[name])
+
             # Find the item in menu
             sku, item_data, category = find_menu_item(item_name)
 
@@ -1441,8 +1480,7 @@ class HolyGuacamoleAgent(AgentBase):
                     and chose_variant(VARIANT_OTHER[item_data["name"]], raw_data)):
                 sku, item_data, category = find_menu_item(VARIANT_OTHER[item_data["name"]])
             if sku and not chose_variant(item_data["name"], raw_data):
-                return ask_aloud(VARIANT_QUESTION[item_data["name"]]
-                                 + combo_hint(order_state["items"], item_data["name"]))
+                return variant_ask(item_data["name"])
 
             # A combo is "2 tacos (your choice)" or "any burrito": the order
             # has to say which, and only the customer can choose.
@@ -1451,10 +1489,14 @@ class HolyGuacamoleAgent(AgentBase):
                 mains = parse_combo_choice(kind, args.get("combo_choice"))
                 if not mains or not said_words(
                         {m.split()[0].lower().replace("&", "") for m in mains}, raw_data):
-                    return ask_aloud(
-                        "Which two tacos for the Taco Combo? We have beef, chicken and bean."
-                        if kind == "Taco" else
-                        "Which burrito for the Burrito Combo? We have beef, chicken, and bean and cheese.")
+                    _q = ("Which two tacos for the Taco Combo? We have beef, chicken and bean."
+                          if kind == "Taco" else
+                          "Which burrito for the Burrito Combo? We have beef, chicken, and bean and cheese.")
+                    return ask_aloud(_q, raw_data,
+                                     again=("Beef, chicken or bean?" if kind == "Taco"
+                                            else "Beef, chicken, or bean and cheese?"),
+                                     hints=["beef", "chicken", "bean", "bean and cheese",
+                                            "two beef", "two chicken", "two bean"])
                 item_data = dict(item_data, name=combo_label(kind, mains))
             
             if not sku:
@@ -1476,13 +1518,14 @@ class HolyGuacamoleAgent(AgentBase):
                 if len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION) and len(_said) == 1:
                     sku, item_data, category = find_menu_item(_said[0])
                 elif len(_matches) > 1 and set(_matches) <= set(VARIANT_QUESTION):
-                    return ask_aloud(VARIANT_QUESTION[_matches[0]]
-                                     + combo_hint(order_state["items"], _matches[0]))
+                    return variant_ask(_matches[0])
                 if not sku and len(_matches) > 1:
                     _names = [n.replace("&", "and") for n in _matches]
                     _spoken = (", ".join(_names[:-1]) + (", or " if len(_names) > 2 else " or ")
                                + _names[-1])
-                    return ask_aloud(f"We have {_spoken}. Which one would you like?")
+                    return ask_aloud(f"We have {_spoken}. Which one would you like?", raw_data,
+                                     again=f"Which one: {_spoken}?",
+                                     hints=[n.lower() for n in _names])
                 if not sku:
                     return chainable_result(f"I couldn't find '{item_name}' on our menu. Please check the menu on your screen for available items.")
             
@@ -1580,6 +1623,7 @@ class HolyGuacamoleAgent(AgentBase):
                 order_state["last_combo_pitch"] = None
             
             _remember_response(response)
+            _asked.pop(_call_id, None)   # answered: a later question is asked in full
             result = chainable_result(response)
             save_order_state(result, order_state, global_data)
 
@@ -1636,6 +1680,7 @@ class HolyGuacamoleAgent(AgentBase):
         def remove_item(args, raw_data):
             """Remove item from order"""
             order_state, global_data = get_order_state(raw_data)
+            _asked.pop((raw_data or {}).get("call_id"), None)
             item_name = args["item_name"]
             quantity_to_remove = args.get("quantity", 1)  # Default to removing 1
             
