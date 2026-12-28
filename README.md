@@ -4,7 +4,7 @@
 
 # Holy Guacamole! - AI-Powered Drive-Thru Implementation Guide
 
-**Live Demo:** [https://holyguacamole.signalwire.me](https://holyguacamole.signalwire.me)
+**Live Demo:** [https://holyguacamole.signalwire.io](https://holyguacamole.signalwire.io)
 
 An advanced implementation of a voice-controlled drive-thru ordering system using SignalWire's AI Agent SDK. This guide provides a complete walkthrough of building a production-ready conversational AI agent with state machine architecture, real-time order visualization, and intelligent menu processing.
 
@@ -585,7 +585,7 @@ dokku config:set holyguacamole SWML_BASIC_AUTH_USER=xxx
 dokku config:set holyguacamole SWML_BASIC_AUTH_PASSWORD=xxx
 
 # 4. SSL/Domain setup
-dokku domains:add holyguacamole holyguacamole.signalwire.me
+dokku domains:add holyguacamole holyguacamole.signalwire.io
 dokku letsencrypt:enable holyguacamole
 ```
 
@@ -667,7 +667,7 @@ The result is an AI agent that behaves consistently, handles complex scenarios, 
 
 ## Resources
 
-- **Live Demo**: [https://holyguacamole.signalwire.me](https://holyguacamole.signalwire.me)
+- **Live Demo**: [https://holyguacamole.signalwire.io](https://holyguacamole.signalwire.io)
 - **SignalWire Docs**: [developer.signalwire.com](https://developer.signalwire.com)
 - **SignalWire Python SDK**: [github.com/signalwire/signalwire-python](https://github.com/signalwire/signalwire-python)
 - **Support**: Open an issue on GitHub
